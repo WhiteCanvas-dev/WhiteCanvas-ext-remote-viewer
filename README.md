@@ -32,9 +32,11 @@ View your library from a browser on this PC, or on phones, tablets and other PCs
   - Drag a page sideways and it curls with your finger like paper. Let go after turning it far enough and the page turns; otherwise it falls back (with "Page turn animation" off in Settings, a swipe turns pages as before)
   - While you read, the current position (25 / 63) shows at the bottom left (it hides while the controls show)
   - Tap the bottom-left or bottom-right corner to jump 5 pages forward or back (follows the reading direction; change the number in Settings)
+  - On the first or last page, tapping an edge or corner that cannot turn any further shows the controls, the same as tapping the middle
 - View images. Large images are sent as a smaller copy, and "View original" shows the original
 - Change ratings and tags (can be turned off)
 - "Settings" in the sidebar changes settings for this device (browser) only: how many seconds to skip in videos, how many pages the corners jump in comics, the page turn animation on / off, the tap area for turning pages, the start screen (including where you left off) and the thumbnail size in lists
+- Use the browser's back and forward (on phones, swipe from the screen edge) to return to the folder or screen (bookmarks, history, settings) you were on before. When a viewer is open, back closes it first. Switching the view (Files, Videos, Bookshelf), searching and sorting do not count as a step (going back keeps the current view)
 
 It never deletes, moves or renames files.
 

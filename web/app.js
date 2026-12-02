@@ -260,8 +260,63 @@
     return '/api/media?' + p.toString();
   }
 
-  function reload() {
+  // ─── 戻る・進む ─────────────────────────────────────────
+  // 今いる場所（画面・表示・検索・フォルダ）をブラウザの履歴に持たせ、スワイプやブラウザの戻るで前の場所へ戻れるようにする。
+  // 1 歩にするのは場所か画面が変わったときだけで、表示の切り替え・検索・並び替えは今の歩を書き換える（ユーザーと決めた）
+  var restoringPlace = false;
+  function placeState() {
+    var f = state.files;
+    return {
+      wc: true,
+      page: state.page,
+      query: state.query,
+      files: { lib: f.lib, libName: f.libName, path: f.path, crumbs: f.crumbs.slice() },
+    };
+  }
+  function samePlace(s) {
+    return !!s && s.wc === true && s.page === state.page && s.query === state.query &&
+      !!s.files && s.files.lib === state.files.lib && s.files.path === state.files.path;
+  }
+  function recordPlace(push) {
+    if (restoringPlace) return;
+    // 同じ場所をもう一度押したときは歩を増やさない（戻るを何度も押すことになる）
+    if (push && !samePlace(history.state)) history.pushState(placeState(), '');
+    else history.replaceState(placeState(), '');
+  }
+  // ビューアーを開いたときの歩にも場所を持たせる（進むでこの歩に来たときに、場所が分かるように）
+  function overlayState() {
+    var s = placeState();
+    s.ov = true;
+    return s;
+  }
+  function restorePlace(s) {
+    restoringPlace = true;
+    try {
+      // 表示（ファイル・動画・本棚）は戻さない。場所だけを戻し、表示は今のままにする
+      // （動画の表示に切り替えてから戻ると、ファイルの表示に戻ってしまっていた）
+      state.query = s.query || '';
+      $('search').value = state.query;
+      var f = s.files || {};
+      state.files = { lib: f.lib || null, libName: f.libName || '', path: f.path || '', crumbs: (f.crumbs || []).slice() };
+      if (s.page === 'bookmarks' || s.page === 'history' || s.page === 'settings') {
+        showPage(s.page);
+        // サイドバーから開いたときと同じく、別の機器で変えた分も読み直す
+        if (s.page === 'bookmarks') loadBookmarks();
+        else if (s.page === 'history') loadHistory();
+      } else {
+        renderBar();
+        reload();
+        window.scrollTo(0, 0);
+      }
+    } finally {
+      restoringPlace = false;
+    }
+  }
+
+  // push: 場所か画面が変わった（戻るの 1 歩にする）。無ければ今の歩を書き換える
+  function reload(push) {
     state.page = 'browse';
+    recordPlace(!!push);
     // 開いたときの画面を「最後に見ていた場所」にしたとき用に、表示とフォルダを覚える（T283）
     store('lastPlace', JSON.stringify({ mode: state.mode, files: state.files }));
     state.gen++;
@@ -396,7 +451,7 @@
       list.forEach(function (s) {
         view.appendChild(folderEntry(s.name, function () {
           state.files = { lib: s.libraryId, libName: s.name, path: '', crumbs: [] };
-          reload();
+          reload(true);
         }));
       });
     }).catch(function () { setStatus(t('list.error')); });
@@ -413,7 +468,7 @@
         view.appendChild(folderEntry(f.name, function () {
           state.files.crumbs = state.files.crumbs.concat([{ name: f.name, path: f.storagePath }]);
           state.files.path = f.storagePath;
-          reload();
+          reload(true);
         }));
       });
     }).catch(function () { /* フォルダが読めなくてもファイルは出す */ });
@@ -468,7 +523,7 @@
     root.type = 'button';
     root.addEventListener('click', function () {
       state.files = { lib: null, libName: '', path: '', crumbs: [] };
-      reload();
+      reload(true);
     });
     c.appendChild(root);
     if (!state.files.lib) return;
@@ -480,7 +535,7 @@
       b.addEventListener('click', function () {
         state.files.crumbs = state.files.crumbs.slice(0, i);
         state.files.path = p.path;
-        reload();
+        reload(true);
       });
       c.appendChild(b);
     });
@@ -530,9 +585,11 @@
   $('modes').addEventListener('click', function (e) {
     var b = e.target.closest('.mode');
     if (!b) return;
+    // ブックマーク・履歴・設定の画面から押したときは画面が変わるので 1 歩にする。フォルダの一覧の中では書き換えるだけ
+    var fromPage = state.page !== 'browse';
     state.mode = b.getAttribute('data-mode');
     renderBar();
-    reload();
+    reload(fromPage);
   });
   var searchTimer = null;
   $('search').addEventListener('input', function () {
@@ -598,7 +655,7 @@
     state.files = { lib: null, libName: '', path: '', crumbs: [] };
     state.query = '';
     $('search').value = '';
-    reload();
+    reload(true);
     window.scrollTo(0, 0);
   });
   $('side-bookmarks').addEventListener('click', function () {
@@ -637,6 +694,7 @@
   // ブックマーク・履歴の画面（メインの欄に大きな一覧）
   function showPage(page) {
     state.page = page;
+    recordPlace(true);
     state.gen++; // 読み込み中の一覧の続きを捨てる
     state.loading = false;
     state.pendingOpen = null;
@@ -756,7 +814,7 @@
   function bookmarkRow(b) {
     var row = pageRow(svgIcon(ICON.folder, 28), bookmarkName(b), bookmarkWhere(b), '', function () {
       goToFolder(b);
-      reload();
+      reload(true);
       window.scrollTo(0, 0);
     }, function () {
       changeBookmark({ remove: { lib: b.lib, path: b.path } });
@@ -1285,7 +1343,7 @@
     }
     renderBar();
     state.pendingOpen = h.mediaId;
-    reload();
+    reload(true);
     window.scrollTo(0, 0);
   }
   function openPending() {
@@ -1411,7 +1469,7 @@
     info.hidden = true;
     document.body.classList.add('noscroll');
     // 戻るボタンで閉じられるように
-    if (!history.state || !history.state.ov) history.pushState({ ov: true }, '');
+    if (!history.state || !history.state.ov) history.pushState(overlayState(), '');
   }
 
   function closeOverlay(silent) {
@@ -1424,7 +1482,14 @@
     if (!silent && history.state && history.state.ov) history.back();
   }
   $('ov-close').addEventListener('click', function () { closeOverlay(); });
-  window.addEventListener('popstate', function () { if (current && !current.pip) closeOverlay(true); });
+  window.addEventListener('popstate', function (e) {
+    // ビューアーを開いているときは、まず閉じる（小さな画面で再生している間は閉じずに場所を戻す）
+    if (current && !current.pip) { closeOverlay(true); return; }
+    var s = e.state;
+    // ビューアーを閉じて開く前の歩へ戻っただけなら、場所は同じなので描き直さない（スクロールの位置を残す）
+    if (!s || !s.wc || samePlace(s)) return;
+    restorePlace(s);
+  });
   $('ov-info').addEventListener('click', function () {
     if (!current) return;
     if (!info.hidden) {
@@ -1993,7 +2058,7 @@
         // 小さな画面から戻した: プレーヤーを出し直す
         overlay.classList.remove('overlay--pip');
         document.body.classList.add('noscroll');
-        history.pushState({ ov: true }, '');
+        history.pushState(overlayState(), '');
         poke();
       } else {
         closeOverlay(true);
@@ -2843,18 +2908,23 @@
         api('/api/progress/' + id, { method: 'PUT', body: { page: page, total: count } }).catch(function () {});
       }, 800);
     }
+    // めくれたかを返す（端のページで押したときに操作部を出すため）
     function next() {
       var g = group(page);
       var n = g[g.length - 1] + 1;
-      if (n < count) { page = n; render(); }
+      if (n >= count) return false;
+      page = n;
+      render();
+      return true;
     }
     function prev() {
-      if (page <= 0) return;
+      if (page <= 0) return false;
       var g = group(page);
       var p = g[0] - 1;
-      if (p < 0) return;
+      if (p < 0) return false;
       page = group(p)[0];
       render();
+      return true;
     }
     function goto(i) {
       page = Math.max(0, Math.min(count - 1, i));
@@ -2960,8 +3030,10 @@
     }
     // 隅を押して何ページか送る（T283。設定のページ数。向きは読む向きに合わせる）
     function jump(n) {
-      if (!count) return;
+      if (!count) return false;
+      var before = page;
       goto(page + n);
+      return page !== before;
     }
     // マウスのホイールの上下で帯を横に送る（下へ回すと先のページへ）
     strip.addEventListener('wheel', function (e) {
@@ -2991,13 +3063,16 @@
         var n = readerJumpPages();
         // めくる範囲は左右の端（設定。既定 20%。T283）
         var zone = readerTapZone();
+        var moved;
         if (x < w * zone) {
-          if (corner) jump(rtl ? n : -n);
-          else if (rtl) next(); else prev();
+          if (corner) moved = jump(rtl ? n : -n);
+          else moved = rtl ? next() : prev();
         } else if (x > w * (1 - zone)) {
-          if (corner) jump(rtl ? -n : n);
-          else if (rtl) prev(); else next();
-        } else setChrome(true);
+          if (corner) moved = jump(rtl ? -n : n);
+          else moved = rtl ? prev() : next();
+        } else moved = false;
+        // 最初・最後のページでそれ以上めくれないときは、何も起きないと戸惑うので真ん中と同じく操作部を出す
+        if (!moved) setChrome(true);
       },
     });
     function onKey(e) {
