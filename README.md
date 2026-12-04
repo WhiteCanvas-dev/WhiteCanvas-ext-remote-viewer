@@ -4,6 +4,8 @@
 
 View your library from a browser on this PC, or on phones, tablets and other PCs on your LAN. The other devices only need a browser.
 
+![The three views in a browser: Files, Videos, and Bookshelf](docs/screenshot.webp)
+
 ## What it does
 
 - Walk sources and folders, and view the current folder in three ways (switching keeps your place; it opens in Files)
