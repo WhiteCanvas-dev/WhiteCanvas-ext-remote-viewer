@@ -1,6 +1,6 @@
 {
   "remoteViewer.manifest.name": "Remote Viewer",
-  "remoteViewer.manifest.description": "View your library from a browser on this PC, or on phones, tablets and other PCs on your LAN. Browse with three views (video site, bookshelf and file list), play videos, read archives like comics, and edit ratings and tags. Sign in with a QR code or a password.",
+  "remoteViewer.manifest.description": "View your library from a browser on your phone, tablet, or another PC. Play videos and read archives like comics.",
   "remoteViewer.nav.tooltip": "Remote Viewer",
   "remoteViewer.title": "Remote Viewer",
   "remoteViewer.status.runningLocal": "Running (this PC only)",
