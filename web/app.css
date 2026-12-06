@@ -1034,3 +1034,21 @@ html[data-thumbs="l"] .view--files.view--grid { grid-template-columns: repeat(au
   html[data-thumbs="s"] .view--files.view--grid { grid-template-columns: repeat(4, 1fr); }
   html[data-thumbs="l"] .view--files.view--grid { grid-template-columns: repeat(2, 1fr); }
 }
+
+/* ─── 横断検索（T349）─────────────────────────────────────── */
+.gs { display: flex; margin: 0 0 12px; }
+.gs__input { font-size: 16px; } /* iPhone は 16px より小さい入力欄にフォーカスすると画面を拡大する */
+.gs__hint { color: var(--text-2); font-size: 13px; line-height: 1.7; margin: 8px 2px; }
+.gs__sec { margin: 0 0 18px; }
+.gs__title {
+  display: flex; align-items: baseline; gap: 8px;
+  margin: 0 0 4px; padding: 0 2px 6px;
+  font-size: 13px; font-weight: 700; color: var(--text-2);
+  border-bottom: 1px solid var(--border);
+}
+.gs__n { font-weight: 400; font-size: 12px; font-variant-numeric: tabular-nums; }
+.gs__chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 0 0; }
+.gs__tag, .gs__tagon { display: inline-flex; align-items: center; gap: 6px; }
+.gs__tagn { color: var(--text-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.gs__tagon { margin: 0 0 12px; }
+.gs__more { display: block; margin: 10px auto 0; }

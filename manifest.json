@@ -5,7 +5,7 @@
   "description": "ライブラリを、スマホ・タブレット・ほかの PC のブラウザから見られるようにします。動画の再生も、書庫を漫画のように読むこともできます。",
   "descriptionKey": "remoteViewer.manifest.description",
   "author": "WhiteCanvas Dev",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "minAppVersion": "0.1.0",
   "type": "plugin",
   "runtime": "hybrid",

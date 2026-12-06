@@ -321,6 +321,8 @@ fn router(shared: AppState) -> Router {
         .route("/api/folders", get(api_folders))
         .route("/api/dir", get(api_dir))
         .route("/api/tags", get(api_tags))
+        .route("/api/search/folders", get(api_search_folders))
+        .route("/api/search/tags", get(api_search_tags))
         .route("/api/item/{id}", get(api_item))
         .route("/api/item/{id}/rating", post(api_rating))
         .route("/api/item/{id}/tags", post(api_item_tags))
@@ -773,6 +775,94 @@ struct TagQuery {
 async fn api_tags(State(s): State<AppState>, Query(q): Query<TagQuery>) -> Response {
     match s.core.call("app.tags.list", json!({ "query": q.q.unwrap_or_default(), "limit": 20 })).await {
         Ok(v) => Json(v).into_response(),
+        Err(e) => core_error(e),
+    }
+}
+
+// ─── 横断検索（T349）────────────────────────────────────────
+// ライブラリ全体から、名前に当たるフォルダとタグを探す（ファイルは /api/media）。
+// 一覧の上の検索欄（今いる画面の絞り込み）とは別の画面が使う
+
+/// 横断検索で 1 回に返すフォルダ・タグの数
+const SEARCH_FOLDER_LIMIT: usize = 60;
+const SEARCH_TAG_LIMIT: usize = 30;
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+}
+
+/// 本体の app.source.searchFolders の 1 件（storagePath と relPath）から、移動先（goToFolder の形）を作る。
+/// パンくずの path は、ストレージからの相対パス（childFolders の storagePath と同じ形）
+fn search_folder_place(item: &Value) -> Option<Value> {
+    let lib = item["libraryId"].as_str()?;
+    let storage = item["storagePath"].as_str()?;
+    let rel = item["relPath"].as_str()?;
+    // relPath は storagePath の終わりの部分
+    let root_len = storage.len().checked_sub(rel.len())?;
+    if !storage.is_char_boundary(root_len) {
+        return None;
+    }
+    let mut crumbs: Vec<Crumb> = Vec::new();
+    let mut end = 0usize;
+    for (i, seg) in rel.split(['\\', '/']).enumerate() {
+        let start = end + usize::from(i > 0);
+        end = start + seg.len();
+        if seg.is_empty() {
+            continue;
+        }
+        crumbs.push(Crumb { name: seg.to_string(), path: storage[..root_len + end].to_string() });
+    }
+    let name = crumbs.last()?.name.clone();
+    Some(json!({
+        "lib": lib,
+        "libName": item["sourceName"].as_str().unwrap_or(""),
+        "name": name,
+        "path": storage,
+        "crumbs": crumbs,
+    }))
+}
+
+async fn api_search_folders(State(s): State<AppState>, Query(q): Query<SearchQuery>) -> Response {
+    let c = s.config();
+    let mut params = json!({ "query": q.q.unwrap_or_default(), "limit": SEARCH_FOLDER_LIMIT });
+    // 公開しているソースの中だけ
+    if !c.library_ids.is_empty() {
+        params["libraryIds"] = json!(c.library_ids);
+    }
+    match s.core.call("app.source.searchFolders", params).await {
+        Ok(v) => {
+            let items: Vec<Value> = v["items"].as_array().map(|a| a.iter().filter_map(search_folder_place).collect()).unwrap_or_default();
+            Json(json!({ "items": items, "truncated": v["truncated"].as_bool().unwrap_or(false) })).into_response()
+        }
+        Err(e) => core_error(e),
+    }
+}
+
+/// 除外タグ（設定。名前）は結果に出さない（付いたファイルは一覧に出ないので、名前だけ見えても開けない）
+fn visible_tags(list: &Value, exclude: &[String]) -> Vec<Value> {
+    let hidden: Vec<String> = exclude.iter().map(|t| t.to_lowercase()).collect();
+    list.as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|t| t["name"].as_str().is_some_and(|n| !hidden.contains(&n.to_lowercase())))
+                .take(SEARCH_TAG_LIMIT)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn api_search_tags(State(s): State<AppState>, Query(q): Query<SearchQuery>) -> Response {
+    let query = q.q.unwrap_or_default().trim().to_string();
+    if query.is_empty() {
+        return Json(json!([])).into_response();
+    }
+    let c = s.config();
+    // 除外タグを外したあとも数が足りるように、少し多めに取る
+    let limit = SEARCH_TAG_LIMIT + c.exclude_tags.len();
+    match s.core.call("app.tags.list", json!({ "query": query, "limit": limit })).await {
+        Ok(v) => Json(visible_tags(&v, &c.exclude_tags)).into_response(),
         Err(e) => core_error(e),
     }
 }
@@ -1831,6 +1921,40 @@ async fn api_history_clear(State(s): State<AppState>, Json(_): Json<Value>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 横断検索のフォルダ（T349）: パンくずは、ソースのルートの書き方から 1 段ずつ
+    #[test]
+    fn search_folder_place_builds_crumbs() {
+        let v = search_folder_place(&json!({
+            "libraryId": "lib1", "sourceName": "Media", "name": "京都",
+            "relPath": "旅行\\京都", "storagePath": "media\\lib\\旅行\\京都", "depth": 1
+        }))
+        .unwrap();
+        assert_eq!(v["lib"], "lib1");
+        assert_eq!(v["libName"], "Media");
+        assert_eq!(v["name"], "京都");
+        assert_eq!(v["path"], "media\\lib\\旅行\\京都");
+        assert_eq!(v["crumbs"], json!([
+            { "name": "旅行", "path": "media\\lib\\旅行" },
+            { "name": "京都", "path": "media\\lib\\旅行\\京都" }
+        ]));
+        // ストレージの直下がソース（ルートの書き方が空）
+        let v = search_folder_place(&json!({ "libraryId": "a", "sourceName": "S", "relPath": "Photos", "storagePath": "Photos" })).unwrap();
+        assert_eq!(v["crumbs"], json!([{ "name": "Photos", "path": "Photos" }]));
+        // 形が合わないものは出さない
+        assert!(search_folder_place(&json!({ "libraryId": "a", "relPath": "long\\path", "storagePath": "x" })).is_none());
+    }
+
+    #[test]
+    fn excluded_tags_are_hidden_from_search() {
+        let list = json!([{ "name": "Secret", "mediaCount": 3 }, { "name": "旅行", "mediaCount": 2 }]);
+        let names = |ex: &[&str]| -> Vec<String> {
+            let ex: Vec<String> = ex.iter().map(|s| s.to_string()).collect();
+            visible_tags(&list, &ex).iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(names(&[]), ["Secret", "旅行"]);
+        assert_eq!(names(&["secret"]), ["旅行"]);
+    }
 
     #[test]
     fn mode_filters() {

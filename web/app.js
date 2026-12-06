@@ -81,6 +81,9 @@
     fullscreenExit: '<path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/>',
     // ピクチャーインピクチャー（T283）
     pip: '<rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="6" rx="1"/>',
+    // 横断検索（T349）
+    search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5l5 5"/>',
+    tag: '<path d="M3.5 12.5V4.5h8l9 9-8 8z"/><circle cx="8" cy="9" r="1.3"/>',
     settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/>',
   };
 
@@ -225,7 +228,9 @@
     // 今いる場所（3 つの表示で共有。lib が null ならソースの一覧）
     files: { lib: null, libName: '', path: '', crumbs: [] },
     folders: [],
-    page: 'browse', // browse（フォルダの一覧）/ bookmarks / history / settings
+    page: 'browse', // browse（フォルダの一覧）/ search（横断検索）/ bookmarks / history / settings
+    // 横断検索（T349）の語と、選んだタグ（選ぶと、そのタグの付いたファイルだけを出す）
+    gs: { q: '', tag: null },
     histFilter: ['all', 'video', 'image', 'archive'].indexOf(store('histFilter')) >= 0 ? store('histFilter') : 'all', // 履歴の分類（T283）
     bookmarks: [], // フォルダのブックマーク（サーバーの保存。機器をまたいで共有）
     bmFolders: [], // ブックマークをまとめるフォルダ（1 段だけ。サーバーの保存。T249）
@@ -251,13 +256,26 @@
     p.set('offset', String(state.offset));
     p.set('limit', String(PAGE));
     p.set('mode', state.mode);
-    if (state.files.lib) {
-      p.set('lib', state.files.lib);
-      p.set('path', state.files.path);
-      return '/api/dir?' + p.toString();
-    }
-    // ソースの一覧で検索したときだけ、ライブラリ全体から引く
-    return '/api/media?' + p.toString();
+    // 一覧の上の検索欄は、今いるフォルダの直下の絞り込み（ライブラリ全体から探すのは横断検索の画面。T349）
+    p.set('lib', state.files.lib);
+    p.set('path', state.files.path);
+    return '/api/dir?' + p.toString();
+  }
+
+  // 絞り込みの語のうち、名前に当てる語（`tag:` などのトークン・除外・演算子は名前には当てない）
+  function nameTerms(q) {
+    return (q || '').split(/\s+/).filter(function (w) {
+      return w && w.indexOf(':') < 0 && w.charAt(0) !== '-' && !/^(OR|AND|NOT)$/.test(w);
+    }).map(function (w) { return w.replace(/["()*]/g, '').toLowerCase(); }).filter(Boolean);
+  }
+  // フォルダ・ソースの名前が絞り込みに当たるか。語が無ければ全部出す。名前に当てる語が無い絞り込み
+  // （rating:4 だけ、など）は、フォルダには当てようがないので出さない
+  function matchesName(name, q) {
+    if (!q) return true;
+    var terms = nameTerms(q);
+    if (!terms.length) return false;
+    var n = String(name).toLowerCase();
+    return terms.every(function (w) { return n.indexOf(w) >= 0; });
   }
 
   // ─── 戻る・進む ─────────────────────────────────────────
@@ -271,10 +289,14 @@
       page: state.page,
       query: state.query,
       files: { lib: f.lib, libName: f.libName, path: f.path, crumbs: f.crumbs.slice() },
+      gs: { q: state.gs.q, tag: state.gs.tag },
     };
   }
   function samePlace(s) {
-    return !!s && s.wc === true && s.page === state.page && s.query === state.query &&
+    if (!s || s.wc !== true || s.page !== state.page) return false;
+    // 横断検索の画面は、語と選んだタグが場所（タグを選ぶと 1 歩進み、戻るで元の結果に帰る）
+    if (state.page === 'search') return !!s.gs && s.gs.q === state.gs.q && s.gs.tag === state.gs.tag;
+    return s.query === state.query &&
       !!s.files && s.files.lib === state.files.lib && s.files.path === state.files.path;
   }
   function recordPlace(push) {
@@ -298,7 +320,8 @@
       $('search').value = state.query;
       var f = s.files || {};
       state.files = { lib: f.lib || null, libName: f.libName || '', path: f.path || '', crumbs: (f.crumbs || []).slice() };
-      if (s.page === 'bookmarks' || s.page === 'history' || s.page === 'settings') {
+      state.gs = { q: (s.gs && s.gs.q) || '', tag: (s.gs && s.gs.tag) || null };
+      if (s.page === 'bookmarks' || s.page === 'history' || s.page === 'settings' || s.page === 'search') {
         showPage(s.page);
         // サイドバーから開いたときと同じく、別の機器で変えた分も読み直す
         if (s.page === 'bookmarks') loadBookmarks();
@@ -332,9 +355,9 @@
     renderCrumbs();
     renderBar();
     applyPageChrome();
+    $('search').placeholder = t(state.files.lib ? 'search.filterFolder' : 'search.filterSources');
     if (!state.files.lib) {
-      if (state.query) loadMore();
-      else loadSources();
+      loadSources();
       return;
     }
     var gen = state.gen;
@@ -346,7 +369,8 @@
     // ここで止めないと元のフォルダの一覧の続きが後ろに足されていた。T249）
     if (state.page !== 'browse') return;
     if (state.loading || state.done) return;
-    if (!state.files.lib && !state.query) return;
+    // ソースの一覧にはファイルが無い（検索欄はソースの名前の絞り込み）
+    if (!state.files.lib) return;
     state.loading = true;
     var gen = state.gen;
     setStatus(t('list.loading'));
@@ -447,6 +471,7 @@
     setStatus(t('list.loading'));
     api('/api/sources').then(function (list) {
       if (gen !== state.gen) return;
+      list = list.filter(function (s) { return matchesName(s.name, state.query); });
       setStatus(list.length ? '' : t('list.empty'));
       list.forEach(function (s) {
         view.appendChild(folderEntry(s.name, function () {
@@ -462,7 +487,8 @@
     if (state.files.path) p.set('path', state.files.path);
     return api('/api/folders?' + p.toString()).then(function (list) {
       if (gen !== state.gen) return;
-      state.folders = (list || []).slice();
+      // 検索欄は今いる画面の絞り込みなので、フォルダも名前で絞る（T349。以前はファイルだけ絞っていた）
+      state.folders = (list || []).filter(function (f) { return matchesName(f.name, state.query); });
       if (state.sort === 'name' && state.order === 'desc') state.folders.reverse();
       state.folders.forEach(function (f) {
         view.appendChild(folderEntry(f.name, function () {
@@ -632,6 +658,8 @@
   }
   setIcon('menu', ICON.menu, 20);
   setIcon('side-sources-icon', ICON.sources);
+  setIcon('side-search-icon', ICON.search);
+  setIcon('gs-open', ICON.search, 20);
   setIcon('side-bm-icon', ICON.bookmark);
   setIcon('side-hist-icon', ICON.history);
   setIcon('side-logout-icon', ICON.logout);
@@ -658,6 +686,19 @@
     reload(true);
     window.scrollTo(0, 0);
   });
+  // 横断検索の画面を開く（T349）。前に探した語は残し、タグの絞り込みは外す。開いたら入力欄にすぐ打てる
+  function openSearch() {
+    closeSide();
+    state.gs = { q: state.gs.q, tag: null };
+    showPage('search');
+    var input = $('gs-input');
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }
+  $('side-search').addEventListener('click', openSearch);
+  $('gs-open').addEventListener('click', openSearch);
   $('side-bookmarks').addEventListener('click', function () {
     closeSide();
     showPage('bookmarks');
@@ -677,6 +718,8 @@
   function applyPageChrome() {
     var browse = state.page === 'browse';
     $('side-sources').classList.toggle('side__item--on', browse && !state.files.lib);
+    $('side-search').classList.toggle('side__item--on', state.page === 'search');
+    $('gs-open').hidden = state.page === 'search';
     $('side-bookmarks').classList.toggle('side__item--on', state.page === 'bookmarks');
     $('side-history').classList.toggle('side__item--on', state.page === 'history');
     $('side-settings').classList.toggle('side__item--on', state.page === 'settings');
@@ -703,13 +746,14 @@
     setStatus('');
     var c = $('crumbs');
     c.innerHTML = '';
-    c.appendChild(el('span', 'page-title', t('side.' + page)));
+    c.appendChild(el('span', 'page-title', t(page === 'search' ? 'gs.open' : 'side.' + page)));
     applyPageChrome();
     renderPage();
     window.scrollTo(0, 0);
   }
   function renderPage() {
-    if (state.page === 'bookmarks') renderBookmarksPage();
+    if (state.page === 'search') renderSearchPage();
+    else if (state.page === 'bookmarks') renderBookmarksPage();
     else if (state.page === 'history') renderHistoryPage();
     else if (state.page === 'settings') renderSettingsPage();
     applyPageChrome();
@@ -739,6 +783,226 @@
       row.appendChild(x);
     }
     return row;
+  }
+
+  // ─── 横断検索（T349）──────────────────────────────────────
+  // ライブラリ全体から、名前に当たるフォルダ・タグ・ファイルをまとめて探し、種類ごとに区切って出す。
+  // 一覧の上の検索欄（今いる画面の絞り込み）とは別の画面（ユーザーと決めた）。
+  // フォルダを押すとそのフォルダへ移り、タグを押すとそのタグの付いたファイルだけを出し、ファイルを押すと開く。
+  // どれも 1 歩なので、ブラウザの戻るで結果に帰れる
+  var GS_FOLDERS_SHOWN = 5; // 最初に出すフォルダの数（残りは「ほか n 件を表示」）
+  var gsGen = 0; // 打ち直すたびに増やす（古い応答を捨てる）
+  var gsTimer = null;
+
+  function renderSearchPage() {
+    view.innerHTML = '';
+    setStatus('');
+    var box = el('div', 'gs');
+    var input = el('input', 'search gs__input');
+    input.type = 'search';
+    input.id = 'gs-input';
+    input.placeholder = t('gs.placeholder');
+    input.setAttribute('enterkeyhint', 'search');
+    input.value = state.gs.q;
+    box.appendChild(input);
+    view.appendChild(box);
+    var body = el('div', 'gs__body');
+    view.appendChild(body);
+    input.addEventListener('input', function () {
+      clearTimeout(gsTimer);
+      var v = input.value;
+      gsTimer = setTimeout(function () {
+        if (state.page !== 'search') return;
+        // 打ち直したら、タグの絞り込みは外して全体から探し直す。打っている間は今の歩を書き換えるだけ
+        state.gs = { q: v.trim(), tag: null };
+        recordPlace(false);
+        runSearch(body);
+      }, 350);
+    });
+    runSearch(body);
+  }
+
+  function gsSection(title) {
+    var sec = el('section', 'gs__sec');
+    sec.hidden = true;
+    var head = el('h2', 'gs__title');
+    head.appendChild(el('span', null, title));
+    var n = el('span', 'gs__n');
+    head.appendChild(n);
+    sec.appendChild(head);
+    var list = el('div', 'gs__list');
+    sec.appendChild(list);
+    return { sec: sec, list: list, n: n };
+  }
+
+  function gsFilesUrl(query, offset) {
+    var p = new URLSearchParams();
+    p.set('q', query);
+    p.set('sort', 'imported');
+    p.set('order', 'desc');
+    p.set('offset', String(offset));
+    p.set('limit', String(PAGE));
+    return '/api/media?' + p.toString();
+  }
+
+  // ファイルのある場所（ソースの中のフォルダ）。分からなければ空
+  function gsFileWhere(item) {
+    var p = String(item.relative_path || '').replace(/\//g, '\\');
+    var i = p.lastIndexOf('\\');
+    return i > 0 ? p.slice(0, i).split('\\').join(' › ') : '';
+  }
+
+  function runSearch(body) {
+    var gen = ++gsGen;
+    body.innerHTML = '';
+    var q = state.gs.q;
+    var tag = state.gs.tag;
+    if (!q && !tag) {
+      setStatus('');
+      body.appendChild(el('p', 'gs__hint', t('gs.hint')));
+      return;
+    }
+    var alive = function () { return gen === gsGen && state.page === 'search'; };
+
+    if (tag) {
+      // 選んだタグ: 外すボタンと、そのタグの付いたファイル
+      var chip = el('button', 'hist-filter__chip hist-filter__chip--on gs__tagon');
+      chip.type = 'button';
+      chip.title = t('gs.clearTag');
+      chip.appendChild(el('span', null, t('gs.tagFilter', { name: tag })));
+      chip.appendChild(svgIcon(ICON.close, 14));
+      chip.addEventListener('click', function () {
+        state.gs = { q: state.gs.q, tag: null };
+        recordPlace(true);
+        runSearch(body);
+      });
+      body.appendChild(chip);
+    }
+
+    var folders = gsSection(t('gs.folders'));
+    var tags = gsSection(t('gs.tags'));
+    var files = gsSection(t('gs.files'));
+    body.appendChild(folders.sec);
+    body.appendChild(tags.sec);
+    body.appendChild(files.sec);
+
+    // 3 つとも終わったときに何も無ければ「見つかりませんでした」
+    var pending = tag ? 1 : 3;
+    var found = 0;
+    setStatus(t('list.loading'));
+    var settle = function (n) {
+      if (!alive()) return;
+      found += n;
+      pending--;
+      if (pending === 0) setStatus(found ? '' : t('list.empty'));
+    };
+
+    if (!tag) {
+      // フォルダ: 名前の当たったソース → フォルダ（本体の app.source.searchFolders）
+      Promise.all([
+        api('/api/sources').catch(function () { return []; }),
+        api('/api/search/folders?q=' + encodeURIComponent(q)).catch(function () { return { items: [] }; }),
+      ]).then(function (r) {
+        if (!alive()) return;
+        var rows = [];
+        (r[0] || []).filter(function (s) { return matchesName(s.name, q); }).forEach(function (s) {
+          rows.push({ name: s.name, where: t('gs.source'), place: { lib: s.libraryId, libName: s.name, path: '', crumbs: [] } });
+        });
+        ((r[1] && r[1].items) || []).forEach(function (f) {
+          var parents = [f.libName].concat((f.crumbs || []).slice(0, -1).map(function (c) { return c.name; }));
+          rows.push({ name: f.name, where: parents.join(' › '), place: f });
+        });
+        if (rows.length) {
+          folders.sec.hidden = false;
+          folders.n.textContent = rows.length.toLocaleString() + (r[1] && r[1].truncated ? '+' : '');
+          var add = function (row) {
+            folders.list.appendChild(pageRow(svgIcon(ICON.folder, 26), row.name, row.where, '', function () {
+              goToFolder(row.place);
+              reload(true);
+              window.scrollTo(0, 0);
+            }));
+          };
+          rows.slice(0, GS_FOLDERS_SHOWN).forEach(add);
+          if (rows.length > GS_FOLDERS_SHOWN) {
+            var more = el('button', 'btn btn--small gs__more', t('gs.more', { n: (rows.length - GS_FOLDERS_SHOWN).toLocaleString() }));
+            more.type = 'button';
+            more.addEventListener('click', function () {
+              more.remove();
+              rows.slice(GS_FOLDERS_SHOWN).forEach(add);
+            });
+            folders.sec.appendChild(more);
+          }
+        }
+        settle(rows.length);
+      });
+
+      // タグ: 名前の当たったタグ。押すと、そのタグの付いたファイルだけにする
+      api('/api/search/tags?q=' + encodeURIComponent(nameTerms(q).join(' ') || q)).catch(function () { return []; }).then(function (list) {
+        if (!alive()) return;
+        list = list || [];
+        if (list.length) {
+          tags.sec.hidden = false;
+          tags.n.textContent = list.length.toLocaleString();
+          tags.list.className = 'gs__chips';
+          list.forEach(function (tg) {
+            var b = el('button', 'hist-filter__chip gs__tag');
+            b.type = 'button';
+            b.appendChild(svgIcon(ICON.tag, 14));
+            b.appendChild(el('span', null, tg.name));
+            if (tg.mediaCount != null) b.appendChild(el('span', 'gs__tagn', Number(tg.mediaCount).toLocaleString()));
+            b.addEventListener('click', function () {
+              state.gs = { q: state.gs.q, tag: tg.name };
+              recordPlace(true);
+              runSearch(body);
+              window.scrollTo(0, 0);
+            });
+            tags.list.appendChild(b);
+          });
+        }
+        settle(list.length);
+      });
+    }
+
+    // ファイル: アプリと同じ検索（語はファイル名・パス・メモ・付いているタグ名に当たる）。タグを選んだらそのタグだけ
+    var query = tag ? 'tag:' + tag.replace(/ /g, '%20') : q;
+    var offset = 0;
+    var moreBtn = null;
+    var loadFiles = function (first) {
+      api(gsFilesUrl(query, offset)).then(function (r) {
+        if (!alive()) return;
+        var items = r.items || [];
+        var total = r.total || 0;
+        offset += items.length;
+        if (total > 0) {
+          files.sec.hidden = false;
+          files.n.textContent = total.toLocaleString();
+        }
+        items.forEach(function (it) {
+          var aside = it.duration_ms ? fmtDuration(it.duration_ms) : '';
+          files.list.appendChild(pageRow(thumbImg(it, 'prow__img'), it.filename, gsFileWhere(it), aside, function () {
+            openAlone(it.media_id);
+          }));
+        });
+        if (moreBtn) moreBtn.remove();
+        moreBtn = null;
+        if (items.length && offset < total) {
+          moreBtn = el('button', 'btn btn--small gs__more', t('gs.moreFiles'));
+          moreBtn.type = 'button';
+          moreBtn.addEventListener('click', function () {
+            moreBtn.disabled = true;
+            loadFiles(false);
+          });
+          files.sec.appendChild(moreBtn);
+        }
+        if (first) settle(total);
+      }).catch(function (e) {
+        if (!alive()) return;
+        if (moreBtn) moreBtn.disabled = false;
+        if (first) settle(0);
+        if (e.message !== 'login') toast(t('list.error'));
+      });
+    };
+    loadFiles(true);
   }
 
   // ─── フォルダのブックマーク ─────────────────────────────

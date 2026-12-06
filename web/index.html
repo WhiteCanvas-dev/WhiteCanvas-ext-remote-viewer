@@ -29,6 +29,11 @@
         <span class="side__icon" id="side-sources-icon"></span>
         <span data-i18n="files.sources"></span>
       </button>
+      <!-- ライブラリ全体の横断検索（T349。一覧の上の検索欄は、今いる画面の絞り込み） -->
+      <button type="button" class="side__item" id="side-search">
+        <span class="side__icon" id="side-search-icon"></span>
+        <span class="side__label" data-i18n="side.search"></span>
+      </button>
       <button type="button" class="side__item" id="side-bookmarks">
         <span class="side__icon" id="side-bm-icon"></span>
         <span class="side__label" data-i18n="side.bookmarks"></span>
@@ -62,6 +67,7 @@
         </nav>
       </div>
       <div class="bar__tools">
+        <button type="button" class="icon-btn" id="gs-open" data-i18n-title="gs.open"></button>
         <button type="button" class="icon-btn bm-btn" id="bm-toggle" hidden></button>
         <button type="button" class="icon-btn" id="layout" hidden></button>
       </div>
@@ -73,7 +79,7 @@
       <button type="button" class="btn btn--small" id="bm-new-folder" data-i18n="bm.newFolder" hidden></button>
     </div>
     <div class="search-row" id="search-row">
-      <input type="search" id="search" class="search" data-i18n-placeholder="search.placeholder" enterkeyhint="search" />
+      <input type="search" id="search" class="search" data-i18n-placeholder="search.filterFolder" enterkeyhint="search" />
       <select id="sort" class="select"></select>
     </div>
     <div class="count" id="count"></div>
