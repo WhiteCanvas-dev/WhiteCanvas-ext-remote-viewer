@@ -36,6 +36,8 @@ const KEY_TOKEN: &str = "access_token";
 const KEY_PASSWORD: &str = "password_hash";
 /// 1 回に返す件数の上限（無限スクロールで少しずつ読む）
 const MAX_PAGE: i64 = 200;
+/// 本体の検索が 1 回に返す件数の上限（フォルダの画像をまとめて読むとき）
+const CORE_PAGE: i64 = 500;
 /// 書庫のページの一覧を覚えておく数（めくるたびに書庫を開かない）
 const PAGES_CACHE: usize = 32;
 /// 画面のファイルの CSP。通信は自分（このサーバー）だけ。inline の script は使わない
@@ -328,7 +330,7 @@ fn router(shared: AppState) -> Router {
         .route("/api/item/{id}/tags", post(api_item_tags))
         .route("/api/item/{id}/viewed", post(api_viewed))
         .route("/api/item/{id}/folder-images", get(api_folder_images))
-        .route("/api/item/{id}/folder-progress", post(api_folder_progress))
+        .route("/api/item/{id}/folder-progress", get(api_folder_progress_get).post(api_folder_progress))
         .route("/api/video/{id}", get(api_video))
         .route("/api/archive/{id}/pages", get(api_pages))
         .route("/api/progress/{id}", get(api_progress_get).put(api_progress))
@@ -988,21 +990,39 @@ async fn api_folder_images(State(s): State<AppState>, UrlPath(id): UrlPath<Strin
     let alone = Json(json!({ "items": [slim(&item)], "index": 0, "progress": Value::Null })).into_response();
     let Ok(Some(loc)) = locate(&s, &id).await else { return alone };
     let query = format!("dir:{}:{} -type:virtual type:image", loc.lib, loc.path.replace(' ', "%20"));
+    let lq = ListQuery { q: None, mode: None, sort: q.sort.clone(), order: q.order.clone(), offset: None, limit: None };
+    let mut params = list_params(&lq, query);
+    params["limit"] = json!(CORE_PAGE);
+    // 降順は list_page と同じく「昇順の逆読み」。まとめて読むので、ページごとに件数を数え直さず最後に 1 回だけ逆にする（T407）
+    let reversed = params["order"].as_str() == Some("desc") && reverse_by_ascending(params["sort"].as_str().unwrap_or(""));
+    if reversed {
+        params["order"] = json!("asc");
+    }
     let mut items: Vec<Value> = Vec::new();
     let mut offset: i64 = 0;
     loop {
-        let lq = ListQuery { q: None, mode: None, sort: q.sort.clone(), order: q.order.clone(), offset: Some(offset), limit: Some(MAX_PAGE) };
-        let r = match s.list_page(list_params(&lq, query.clone())).await {
+        params["offset"] = json!(offset);
+        let r = match s.query(params.clone()).await {
             Ok(r) => r,
             Err(e) => return core_error(e),
         };
+        let total = r["total"].as_i64().unwrap_or(0);
+        // 上限を超えるフォルダの降順は、昇順の後ろの方（降順の先頭）を読む
+        let start = if reversed { (total - FOLDER_IMAGES_MAX as i64).max(0) } else { 0 };
+        if offset < start {
+            offset = start;
+            continue;
+        }
         let page = r["items"].as_array().cloned().unwrap_or_default();
         let n = page.len() as i64;
         items.extend(page.iter().map(slim));
         offset += n;
-        if n == 0 || offset >= r["total"].as_i64().unwrap_or(0) || items.len() >= FOLDER_IMAGES_MAX {
+        if n == 0 || offset >= total || items.len() >= FOLDER_IMAGES_MAX {
             break;
         }
+    }
+    if reversed {
+        items.reverse();
     }
     let pos = |mid: &str| items.iter().position(|v| v["media_id"].as_str() == Some(mid));
     // 上限より後ろの画像を開いたときは、その 1 枚だけ
@@ -1021,8 +1041,42 @@ async fn api_folder_images(State(s): State<AppState>, UrlPath(id): UrlPath<Strin
     Json(json!({ "items": items, "index": index, "progress": progress })).into_response()
 }
 
+/// そのフォルダで最後に見た画像だけを返す（`{ saved: 画像 | null, index, total }`）。フォルダの一覧は読まないので、枚数に関係なくすぐ返る。
+/// 開く前に「続きから / この画像から」を尋ねるのに使う（T407）。index と total は見たときの位置（古い記録には無いので null）
+async fn api_folder_progress_get(State(s): State<AppState>, UrlPath(id): UrlPath<String>) -> Response {
+    let Some(item) = s.visible(&id).await else { return error(StatusCode::NOT_FOUND, "notFound") };
+    if item["media_type"].as_str() != Some("image") {
+        return error(StatusCode::NOT_FOUND, "notFound");
+    }
+    let none = || Json(json!({ "saved": Value::Null, "index": Value::Null, "total": Value::Null })).into_response();
+    let Ok(Some(loc)) = locate(&s, &id).await else { return none() };
+    let record = s
+        .core
+        .call("app.storage.get", json!({ "key": folder_progress_key(&loc.lib, &loc.path) }))
+        .await
+        .ok()
+        .and_then(|v| v.as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()));
+    let Some(record) = record else { return none() };
+    let Some(saved_id) = record["mediaId"].as_str() else { return none() };
+    // 公開範囲から外れた・ほかのフォルダへ移った画像は、続きにしない
+    let Some(saved) = s.visible(saved_id).await else { return none() };
+    match locate(&s, saved_id).await {
+        Ok(Some(l)) if l.lib == loc.lib && l.path == loc.path => {}
+        _ => return none(),
+    }
+    let saved = json!({ "media_id": saved["media_id"], "filename": saved["filename"], "media_type": saved["media_type"], "width": saved["width"], "height": saved["height"] });
+    Json(json!({ "saved": saved, "index": record["index"], "total": record["total"] })).into_response()
+}
+
+#[derive(Deserialize)]
+struct FolderProgressBody {
+    /// 見たときの位置と枚数（最初・最後の画像の記録は、次に開くとき尋ねないため）
+    index: Option<u64>,
+    total: Option<u64>,
+}
+
 /// そのフォルダで最後に見た画像を覚える（フォルダごとに 1 つ。機器をまたいで共有）
-async fn api_folder_progress(State(s): State<AppState>, UrlPath(id): UrlPath<String>) -> Response {
+async fn api_folder_progress(State(s): State<AppState>, UrlPath(id): UrlPath<String>, Json(b): Json<FolderProgressBody>) -> Response {
     let Some(item) = s.visible(&id).await else { return error(StatusCode::NOT_FOUND, "notFound") };
     if item["media_type"].as_str() != Some("image") {
         return error(StatusCode::NOT_FOUND, "notFound");
@@ -1032,7 +1086,7 @@ async fn api_folder_progress(State(s): State<AppState>, UrlPath(id): UrlPath<Str
         Ok(None) => return Json(json!({ "ok": true })).into_response(), // ソースの外は覚えない
         Err(e) => return core_error(e),
     };
-    let value = json!({ "mediaId": id, "at": auth::now_ms() }).to_string();
+    let value = json!({ "mediaId": id, "index": b.index, "total": b.total, "at": auth::now_ms() }).to_string();
     match s.core.call("app.storage.set", json!({ "key": folder_progress_key(&loc.lib, &loc.path), "value": value })).await {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
         Err(e) => core_error(e),

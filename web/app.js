@@ -214,7 +214,8 @@
     // 開いたときはいつもファイラー（ソースの一覧）から始める（ユーザーと決めた）
     mode: 'files',
     query: '',
-    sort: store('sort') || 'imported',
+    // 既定は更新日時（追加日は 1 回のスキャンで入れたものがほぼ同じ時刻になり、名前順と変わらない。ユーザーと決めた。T407）
+    sort: store('sort') || 'mtime',
     // ランダムの種（ランダムを選ぶたびに変える。同じ種のうちはページを読み足しても順番が崩れない）
     seed: Math.floor(Math.random() * 1e8) + 1,
     order: store('order') || 'desc',
@@ -237,7 +238,7 @@
     history: [], // ブラウザで開いたもの（サーバーの保存。新しい順）
     pendingOpen: null, // 履歴から移ったあと、一覧が読めたら開くファイルの media_id
   };
-  if (SORTS.indexOf(state.sort) < 0) state.sort = 'imported';
+  if (SORTS.indexOf(state.sort) < 0) state.sort = 'mtime';
 
   // ─── 一覧 ───────────────────────────────────────────────
   var view = $('view');
@@ -2667,26 +2668,49 @@
   }
 
   // 画像: そのフォルダの画像だけを、書庫と同じビューアーでめくる（動画・書庫・ほかのファイルは入れない）。
-  // 並びは今の一覧の並び替え。そのフォルダで前に見た画像があれば、開く前に「続きから / この画像から」を選ばせる
+  // 並びは今の一覧の並び替え。そのフォルダで前に見た画像があれば、開く前に「続きから / この画像から」を選ばせる。
+  // フォルダの画像の一覧は枚数が多いと時間がかかるので、待たずに 1 枚だけで開き、届いたら前後の画像を足す（T407）
   function openImages(item) {
     var p = new URLSearchParams();
     p.set('sort', state.sort === 'random' ? 'random:' + state.seed : state.sort);
     p.set('order', state.order);
-    api('/api/item/' + encodeURIComponent(item.media_id) + '/folder-images?' + p.toString()).then(function (r) {
-      var images = r.items && r.items.length ? r.items : [item];
-      var index = Math.max(0, Math.min(images.length - 1, Number(r.index) || 0));
-      var total = images.length;
-      var saved = r.progress ? Number(r.progress.index) : -1;
-      // 開いた画像が覚えていた画像なら尋ねない。最初・最後の画像の記録も尋ねない（書庫と同じ）
-      if (!(saved > 0 && saved < total - 1 && saved !== index)) { readArchive(item, index, false, images); return; }
-      chooseStart(item, [
-        { label: t('reader.resumeFrom', { page: saved + 1, total: total }), primary: true, run: function () { readArchive(item, saved, true, images); } },
-        { label: t('reader.fromHere', { page: index + 1, total: total }), run: function () { readArchive(item, index, false, images); } },
+    var base = '/api/item/' + encodeURIComponent(item.media_id);
+    var loaded = null; // 届いたフォルダの画像の一覧
+    // 一覧を読めなくても開いた 1 枚は見られるので、失敗は空の一覧として扱う
+    var list = api(base + '/folder-images?' + p.toString())
+      .then(function (r) { return r.items || []; })
+      .catch(function () { return []; })
+      .then(function (items) { loaded = items; return items; });
+    function open(target, resumed) {
+      var at = loaded ? indexOfMedia(loaded, target.media_id) : -1;
+      if (at >= 0) readArchive(item, at, resumed, loaded);
+      else readArchive(item, 0, resumed, [target], loaded ? null : list);
+    }
+    api(base + '/folder-progress').then(function (r) {
+      var saved = r.saved;
+      // 開いた画像が覚えていた画像なら尋ねない。最初・最後の画像の記録も尋ねない（書庫と同じ。位置の無い古い記録は尋ねる）
+      var atEdge = r.total != null && r.index != null && !(r.index > 0 && r.index < r.total - 1);
+      if (!saved || saved.media_id === item.media_id || atEdge) { open(item, false); return; }
+      var buttons = chooseStart(item, [
+        { label: t('reader.resumeNow'), primary: true, run: function () { open(saved, true); } },
+        { label: t('reader.hereNow'), run: function () { open(item, false); } },
       ]);
-    }).catch(function () { readArchive(item, 0, false, [item]); });
+      // 何枚目かは一覧が届いてから添える
+      list.then(function (items) {
+        var s = indexOfMedia(items, saved.media_id);
+        var i = indexOfMedia(items, item.media_id);
+        if (s >= 0) buttons[0].textContent = t('reader.resumeFrom', { page: s + 1, total: items.length });
+        if (i >= 0) buttons[1].textContent = t('reader.fromHere', { page: i + 1, total: items.length });
+      });
+    }).catch(function () { open(item, false); });
   }
 
-  // 開く前の選択肢（外を押す・Esc で開かずに閉じる）
+  function indexOfMedia(items, mediaId) {
+    for (var i = 0; i < items.length; i++) if (items[i].media_id === mediaId) return i;
+    return -1;
+  }
+
+  // 開く前の選択肢（外を押す・Esc で開かずに閉じる）。選択肢のボタンを返す（あとから文字を変えられるように）
   function chooseStart(item, options) {
     var back = el('div', 'choice');
     var box = el('div', 'choice__box');
@@ -2704,11 +2728,7 @@
       box.appendChild(b);
       return b;
     }
-    var first = null;
-    options.forEach(function (o) {
-      var b = option(o.label, o.primary ? 'btn--primary' : '', o.run);
-      if (!first) first = b;
-    });
+    var buttons = options.map(function (o) { return option(o.label, o.primary ? 'btn--primary' : '', o.run); });
     // 外を押す・Esc で何もせずに閉じる
     back.addEventListener('click', function (e) { if (e.target === back) done(); });
     function onKey(e) {
@@ -2717,15 +2737,20 @@
     document.addEventListener('keydown', onKey, true);
     back.appendChild(box);
     document.body.appendChild(back);
-    first.focus();
+    buttons[0].focus();
+    return buttons;
   }
 
-  // images を渡すと、書庫のページの代わりにその画像の並びをめくる
-  function readArchive(item, startPage, resumed, images) {
+  // images を渡すと、書庫のページの代わりにその画像の並びをめくる。
+  // later（フォルダの画像の一覧の Promise）も渡すと、届くまでは images だけで開いておき、届いたら入れ替える（T407）
+  function readArchive(item, startPage, resumed, images, later) {
     showOverlay(item, 'reader');
     overlay.classList.add('overlay--chrome-off');
     var id = encodeURIComponent(item.media_id);
     var isImages = !!images;
+    var partial = !!later; // 一覧がまだ届いていない（開いた 1 枚だけ）
+    var located = !later; // 今の画像の、フォルダの中での位置が分かっている
+    var pendingJump = 0; // 届く前にめくろうとした分（届いてからめくる）
     var orig = false; // 画像: 元の大きさで見る（ページを移ると縮小版に戻す）
     var lastPage = -1;
     var viewedFirst = null; // 画像: 開いた 1 枚（履歴に足した分。閲覧の記録を二重にしない）
@@ -2899,21 +2924,62 @@
         pageCurl(oldCopy, null, oldRect, turned > 0 ? rtl : !rtl, true);
       }
       var last = g[g.length - 1];
-      label.textContent = t('reader.page', { page: (g.length > 1 ? (g[0] + 1) + '-' + (last + 1) : page + 1), total: count });
-      pos.textContent = label.textContent;
-      seek.max = String(count - 1);
-      seek.value = String(page);
-      clearSeekTarget();
+      renderPosition(g);
       seek.style.direction = rtl ? 'rtl' : 'ltr';
       setToolIcon(dirBtn, rtl ? ICON.rtl : ICON.ltr, t(rtl ? 'reader.rtl' : 'reader.ltr'));
       setToolIcon(spreadBtn, spread ? ICON.spread : ICON.single, t(spread ? 'reader.spread' : 'reader.single'));
       shiftBtn.hidden = !useSpread();
-      // 先読み（次の 3 ページ）
+      preloadAfter(last);
+      markStrip(false);
+      saveProgress();
+    }
+    // 今の位置（枚数とバー）。一覧が届くまでは「1 / 1」と出さずに空けておく
+    function renderPosition(g) {
+      var last = g[g.length - 1];
+      label.textContent = partial ? '' : t('reader.page', { page: (g.length > 1 ? (g[0] + 1) + '-' + (last + 1) : page + 1), total: count });
+      pos.textContent = label.textContent;
+      seek.max = String(count - 1);
+      seek.value = String(page);
+      clearSeekTarget();
+    }
+    // 先読み（次の 3 ページ）
+    function preloadAfter(last) {
       for (var k = 1; k <= 3; k++) {
         if (last + k < count) new Image().src = pageUrl(last + k);
       }
-      markStrip(false);
-      saveProgress();
+    }
+    // フォルダの画像の一覧が届いた: 見ている画像はそのままに、前後の画像を足す
+    function fillImages(items) {
+      if (!alive) return;
+      partial = false;
+      var at = indexOfMedia(items, images[page].media_id);
+      if (at >= 0) {
+        located = true;
+        images = items;
+        count = items.length;
+        page = at;
+        lastPage = at; // めくったことにしない（動きを付けない・元の大きさの表示を戻さない）
+        if (resumed && page > 0) toast(t('reader.resume', { page: page + 1, total: count }));
+      }
+      strip.innerHTML = '';
+      stripBtns = [];
+      page = group(page)[0];
+      var g = group(page);
+      if (g.length > 1) {
+        lastPage = page;
+        render(); // 見開きは隣の画像も並べる
+      } else {
+        // 読み込み中かもしれない絵を作り直さず、位置の表示だけを直す
+        renderPosition(g);
+        preloadAfter(page);
+        saveProgress();
+      }
+      if (!strip.hidden) openStrip();
+      var n = pendingJump;
+      pendingJump = 0;
+      if (n === 1) next();
+      else if (n === -1) prev();
+      else if (n) goto(page + n);
     }
     // ページの絵が実際に出ている範囲（ステージの中の座標）。見開きは 2 枚を合わせた範囲。読めていなければステージ全体
     function pagesRect() {
@@ -3161,10 +3227,11 @@
     function saveProgress() {
       clearTimeout(saveTimer);
       saveTimer = setTimeout(function () {
+        if (partial) return; // 位置が分からないうちは覚えない（一覧が届いたら呼び直す）
         if (isImages) {
           // そのフォルダで最後に見た画像を覚え、止まって見た画像は閲覧の記録に残す（履歴には足さない）
           var it = images[page];
-          api('/api/item/' + encodeURIComponent(it.media_id) + '/folder-progress', { method: 'POST', body: {} }).catch(function () {});
+          api('/api/item/' + encodeURIComponent(it.media_id) + '/folder-progress', { method: 'POST', body: located ? { index: page, total: count } : {} }).catch(function () {});
           if (it.media_id !== viewedFirst) markViewed(it, false);
           viewedFirst = null;
           return;
@@ -3174,6 +3241,7 @@
     }
     // めくれたかを返す（端のページで押したときに操作部を出すため）
     function next() {
+      if (partial) { pendingJump = 1; return true; }
       var g = group(page);
       var n = g[g.length - 1] + 1;
       if (n >= count) return false;
@@ -3182,6 +3250,7 @@
       return true;
     }
     function prev() {
+      if (partial) { pendingJump = -1; return true; }
       if (page <= 0) return false;
       var g = group(page);
       var p = g[0] - 1;
@@ -3295,6 +3364,7 @@
     // 隅を押して何ページか送る（T283。設定のページ数。向きは読む向きに合わせる）
     function jump(n) {
       if (!count) return false;
+      if (partial) { pendingJump = n; return true; }
       var before = page;
       goto(page + n);
       return page !== before;
@@ -3389,6 +3459,7 @@
       }
       if (resumed && page > 0) toast(t('reader.resume', { page: page + 1, total: count }));
       goto(page);
+      if (later) later.then(fillImages);
     }).catch(function () {
       if (alive) pagesEl.appendChild(el('p', 'msg', t('list.error')));
     });
